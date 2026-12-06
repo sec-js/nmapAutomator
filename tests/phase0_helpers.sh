@@ -1,5 +1,7 @@
 #!/bin/sh
-# Lightweight checks for Phase 0 parsing / matching helpers (no nmap required)
+# Lightweight checks for Phase 0 parsing / matching helpers (no nmap required).
+# Progress/LDAP cases document the awk/grep contracts used in nmapAutomator.sh;
+# the UDP check reads the production script file directly.
 set -eu
 
 fail=0

@@ -89,6 +89,12 @@ else
         DNSSTRING="--system-dns"
 fi
 
+# Reject DNS values that could break into shell metacharacters when recon lines are eval'd
+if [ -n "${DNSSERVER}" ] && ! expr "${DNSSERVER}" : '^[0-9A-Za-z._:-]\{1,253\}$' >/dev/null; then
+        printf "${RED}\nInvalid DNS server value!\n"
+        usage
+fi
+
 # Set output dir or default to host-based dir
 if [ -z "${OUTPUTDIR}" ]; then
         OUTPUTDIR="${HOST}"
@@ -330,9 +336,11 @@ networkScan() {
                         (ping -c 1 -${TW} 1 "$(echo $subnet | sed 's/..$//').$ip" 2>/dev/null | grep 'stat' -A1 | xargs | grep -v ', 0.*received' | awk '{print $2}' >>"nmap/Network_${HOST}.nmap") &
                 done
                 wait
-                # POSIX: avoid GNU sed -i; drop blank lines via temp file
-                grep -v '^$' "nmap/Network_${HOST}.nmap" >"nmap/Network_${HOST}.nmap.tmp" &&
-                        mv "nmap/Network_${HOST}.nmap.tmp" "nmap/Network_${HOST}.nmap"
+                # POSIX: avoid GNU sed -i; drop blank lines via a unique temp file
+                networkTmp="$(mktemp "./nmap/Network_${HOST}.XXXXXX")" || networkTmp="nmap/Network_${HOST}.nmap.tmp.$$"
+                # Always replace even when grep finds no nonblank lines (status 1)
+                grep -v '^$' "nmap/Network_${HOST}.nmap" >"${networkTmp}" || true
+                mv -f "${networkTmp}" "nmap/Network_${HOST}.nmap"
                 sort -t . -k 3,3n -k 4,4n "nmap/Network_${HOST}.nmap"
         else
                 printf "${YELLOW}No ping detected.. TCP Network Scan is not implemented yet in Remote mode.\n${NC}"
@@ -531,6 +539,14 @@ recon() {
         IFS="
 "
 
+        # --recon-skip: no recommendations, no extension probes, no tool execution
+        if [ "${RECON_MODE}" = "skip" ]; then
+                printf "${YELLOW}Skipping recon tools (--recon-skip).\n"
+                printf "${NC}\n\n\n"
+                IFS="${origIFS}"
+                return
+        fi
+
         # Run reconRecommend()
         reconRecommend "${HOST}" | tee "nmap/Recon_${HOST}.nmap"
         allRecon="$(grep "${HOST}" "nmap/Recon_${HOST}.nmap" | cut -d " " -f 1 | sort | uniq)"
@@ -557,12 +573,9 @@ recon() {
         secs=30
         count=0
 
-        # Non-interactive: --recon-skip, --yes/--recon-all, or non-TTY stdin defaults to All
+        # Non-interactive: --yes/--recon-all, or non-TTY stdin defaults to All (installed tools only)
         if [ -z "${availableRecon}" ]; then
                 printf "${YELLOW}No Recon Recommendations found...\n"
-                printf "${NC}\n\n\n"
-        elif [ "${RECON_MODE}" = "skip" ]; then
-                printf "${YELLOW}Skipping recon tools (--recon-skip).\n"
                 printf "${NC}\n\n\n"
         elif [ "${RECON_MODE}" = "all" ] || [ ! -t 0 ]; then
                 if [ "${RECON_MODE}" = "all" ]; then
@@ -571,7 +584,13 @@ recon() {
                         printf "${YELLOW}Non-interactive stdin detected; running all recon tools.\n"
                 fi
                 printf "${NC}\n"
-                runRecon "${HOST}" "All"
+                # Run each available tool rather than raw "All" (skips missing tools)
+                oldIFS="${IFS}"
+                IFS=", "
+                for tool in ${availableRecon}; do
+                        [ -n "${tool}" ] && runRecon "${HOST}" "${tool}"
+                done
+                IFS="${oldIFS}"
         else
                 # Ask user for which recon tools to run, default to All if no answer in 30s
                 while [ "${reconCommand}" != "!" ]; do
@@ -587,7 +606,12 @@ recon() {
                                 [ -n "${reconCommand}" ] && break
                         done
                         if expr "${reconCommand}" : '^\([Aa]ll\)$' >/dev/null || [ -z "${reconCommand}" ]; then
-                                runRecon "${HOST}" "All"
+                                oldIFS="${IFS}"
+                                IFS=", "
+                                for tool in ${availableRecon}; do
+                                        [ -n "${tool}" ] && runRecon "${HOST}" "${tool}"
+                                done
+                                IFS="${oldIFS}"
                                 reconCommand="!"
                         elif expr " ${availableRecon}," : ".* ${reconCommand}," >/dev/null; then
                                 runRecon "${HOST}" "${reconCommand}"
@@ -635,14 +659,27 @@ reconRecommend() {
                 echo
         fi
 
-        # DNS Recon
+        # DNS Recon — -d only for domain hosts; -r only when subnet is known
         if echo "${file}" | grep -q "53/tcp" && [ -n "${DNSSERVER}" ]; then
                 printf "${NC}\n"
                 printf "${YELLOW}DNS Recon:\n"
                 printf "${NC}\n"
                 echo "host -l \"${HOST}\" \"${DNSSERVER}\" | tee \"recon/hostname_${HOST}.txt\""
-                echo "dnsrecon -d \"${HOST}\" -r \"${subnet}/24\" -n \"${DNSSERVER}\" | tee \"recon/dnsrecon_${HOST}.txt\""
-                echo "dnsrecon -d \"${HOST}\" -r 127.0.0.0/24 -n \"${DNSSERVER}\" | tee \"recon/dnsrecon-local_${HOST}.txt\""
+                if expr "${HOST}" : '^\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)$' >/dev/null; then
+                        # IP target: range-based dnsrecon without treating the IP as a domain
+                        if [ -n "${subnet}" ]; then
+                                echo "dnsrecon -r \"${subnet}/24\" -n \"${DNSSERVER}\" | tee \"recon/dnsrecon_${HOST}.txt\""
+                        fi
+                        echo "dnsrecon -r 127.0.0.0/24 -n \"${DNSSERVER}\" | tee \"recon/dnsrecon-local_${HOST}.txt\""
+                else
+                        # Domain target: require -d; add reverse range only when subnet was derived
+                        if [ -n "${subnet}" ]; then
+                                echo "dnsrecon -d \"${HOST}\" -r \"${subnet}/24\" -n \"${DNSSERVER}\" | tee \"recon/dnsrecon_${HOST}.txt\""
+                        else
+                                echo "dnsrecon -d \"${HOST}\" -n \"${DNSSERVER}\" | tee \"recon/dnsrecon_${HOST}.txt\""
+                        fi
+                        echo "dnsrecon -d \"${HOST}\" -r 127.0.0.0/24 -n \"${DNSSERVER}\" | tee \"recon/dnsrecon-local_${HOST}.txt\""
+                fi
                 echo "dig -x \"${HOST}\" @${DNSSERVER} | tee \"recon/dig_${HOST}.txt\""
                 echo
         fi
@@ -780,16 +817,29 @@ runRecon() {
         for line in ${reconCommands}; do
                 currentScan="$(echo "${line}" | cut -d ' ' -f 1)"
                 fileName="$(echo "${line}" | awk -F "recon/" '{print $2}')"
-                if [ -n "${fileName}" ] && [ ! -f recon/"${fileName}" ]; then
+                fileName="$(echo "${fileName}" | cut -d '"' -f 1)"
+                if [ -z "${fileName}" ] || [ -f recon/"${fileName}" ]; then
+                        continue
+                fi
+                if ! type "${currentScan}" >/dev/null 2>&1; then
+                        printf "${YELLOW}Skipping missing tool: ${currentScan}\n"
                         printf "${NC}\n"
-                        printf "${YELLOW}Starting ${currentScan} scan\n"
+                        continue
+                fi
+                printf "${NC}\n"
+                printf "${YELLOW}Starting ${currentScan} scan\n"
+                printf "${NC}\n"
+                # Remove partial output on failure so a later run can retry
+                if ! eval "${line}"; then
+                        rm -f recon/"${fileName}"
+                        printf "${RED}${currentScan} failed; removed partial recon/${fileName}\n"
                         printf "${NC}\n"
-                        eval "${line}"
+                else
                         printf "${NC}\n"
                         printf "${YELLOW}Finished ${currentScan} scan\n"
                         printf "${NC}\n"
-                        printf "${YELLOW}=========================\n"
                 fi
+                printf "${YELLOW}=========================\n"
         done
 
         IFS="${origIFS}"
