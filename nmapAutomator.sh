@@ -11,6 +11,8 @@ origIFS="${IFS}"
 # Start timer
 elapsedStart="$(date '+%H:%M:%S' | awk -F: '{print $1 * 3600 + $2 * 60 + $3}')"
 REMOTE=false
+# empty = interactive recon prompt; all = run all recon; skip = skip recon tools
+RECON_MODE=""
 
 # Parse flags
 while [ $# -gt 0 ]; do
@@ -46,6 +48,14 @@ while [ $# -gt 0 ]; do
                 REMOTE=true
                 shift
                 ;;
+        -y | --yes | --recon-all)
+                RECON_MODE="all"
+                shift
+                ;;
+        --recon-skip)
+                RECON_MODE="skip"
+                shift
+                ;;
         *)
                 POSITIONAL="${POSITIONAL} $1"
                 shift
@@ -75,7 +85,7 @@ if [ -n "${DNS}" ]; then
         DNSSERVER="${DNS}"
         DNSSTRING="--dns-server=${DNSSERVER}"
 else
-        DNSSERVER="$(grep 'nameserver' /etc/resolv.conf | grep -v '#' | head -n 1 | awk {'print $NF'})"
+        DNSSERVER="$(grep 'nameserver' /etc/resolv.conf | grep -v '#' | head -n 1 | awk '{print $NF}')"
         DNSSTRING="--system-dns"
 fi
 
@@ -86,14 +96,14 @@ fi
 
 # Set path to nmap binary or default to nmap in $PATH, or resort to --remote mode
 if [ -z "${NMAPPATH}" ] && type nmap >/dev/null 2>&1; then
-        NMAPPATH="$(type nmap | awk {'print $NF'})"
+        NMAPPATH="$(type nmap | awk '{print $NF}')"
 elif [ -n "${NMAPPATH}" ]; then
         NMAPPATH="$(cd "$(dirname ${NMAPPATH})" && pwd -P)/$(basename ${NMAPPATH})"
         # Ensure static binary is executable and is nmap
         if [ ! -x $NMAPPATH ]; then
                 printf "${RED}\nFile is not executable! Attempting chmod +x...${NC}\n"
                 chmod +x $NMAPPATH 2>/dev/null || (printf "${RED}Could not chmod. Running in Remote mode...${NC}\n\n" && REMOTE=true)
-        elif [ $($NMAPPATH -h | head -c4) != "Nmap" ]; then
+        elif [ "$($NMAPPATH -h | head -c4)" != "Nmap" ]; then
                 printf "${RED}\nStatic binary does not appear to be Nmap! Running in Remote mode...${NC}\n\n" && REMOTE=true
         fi
         printf "${GREEN}\nUsing static nmap binary at ${NMAPPATH}${NC}\n"
@@ -106,7 +116,8 @@ fi
 usage() {
         echo
         printf "${RED}Usage: $(basename $0) -H/--host ${NC}<TARGET-IP>${RED} -t/--type ${NC}<TYPE>${RED}\n"
-        printf "${YELLOW}Optional: [-r/--remote ${NC}<REMOTE MODE>${YELLOW}] [-d/--dns ${NC}<DNS SERVER>${YELLOW}] [-o/--output ${NC}<OUTPUT DIRECTORY>${YELLOW}] [-s/--static-nmap ${NC}<STATIC NMAP PATH>${YELLOW}]\n\n"
+        printf "${YELLOW}Optional: [-r/--remote ${NC}<REMOTE MODE>${YELLOW}] [-d/--dns ${NC}<DNS SERVER>${YELLOW}] [-o/--output ${NC}<OUTPUT DIRECTORY>${YELLOW}] [-s/--static-nmap ${NC}<STATIC NMAP PATH>${YELLOW}]\n"
+        printf "${YELLOW}          [-y/--yes/--recon-all ${NC}<AUTO RUN ALL RECON>${YELLOW}] [--recon-skip ${NC}<SKIP RECON TOOLS>${YELLOW}]\n\n"
         printf "Scan Types:\n"
         printf "${YELLOW}\tNetwork : ${NC}Shows all live hosts in the host's network ${YELLOW}(~15 seconds)\n"
         printf "${YELLOW}\tPort    : ${NC}Shows all open ports ${YELLOW}(~15 seconds)\n"
@@ -133,7 +144,7 @@ header() {
         fi
 
         if expr "${HOST}" : '^\(\([[:alnum:]-]\{1,63\}\.\)*[[:alpha:]]\{2,6\}\)$' >/dev/null; then
-                urlIP="$(host -4 -W 1 ${HOST} ${DNSSERVER} 2>/dev/null | grep ${HOST} | head -n 1 | awk {'print $NF'})"
+                urlIP="$(host -4 -W 1 ${HOST} ${DNSSERVER} 2>/dev/null | grep ${HOST} | head -n 1 | awk '{print $NF}')"
                 if [ -n "${urlIP}" ]; then
                         printf "${YELLOW} with IP ${NC}${urlIP}\n\n"
                 else
@@ -247,11 +258,17 @@ cmpPorts() {
 progressBar() {
         [ -z "${2##*[!0-9]*}" ] && return 1
         [ "$(stty size | cut -d ' ' -f 2)" -le 120 ] && width=50 || width=100
-        fill="$(printf "%-$((width == 100 ? $2 : ($2 / 2)))s" "#" | tr ' ' '#')"
-        empty="$(printf "%-$((width - (width == 100 ? $2 : ($2 / 2))))s" " ")"
+        # POSIX arithmetic has no ternary; scale fill length for narrow terminals
+        if [ "${width}" -eq 100 ]; then
+                filledLen="$2"
+        else
+                filledLen=$(($2 / 2))
+        fi
+        fill="$(printf "%-${filledLen}s" "#" | tr ' ' '#')"
+        empty="$(printf "%-$((width - filledLen))s" " ")"
         printf "In progress: $1 Scan ($3 elapsed - $4 remaining)   \n"
         printf "[${fill}>${empty}] $2%% done   \n"
-        printf "\e[2A"
+        printf "\033[2A"
 }
 
 # Calculate current progress bar status based on nmap stats (with --stats-every)
@@ -267,19 +284,25 @@ nmapProgressBar() {
         fi
 
         # Keep checking nmap stats and calling progressBar() every $refreshRate
+        # Use awk (not GNU sed brace syntax) so progress parsing works on macOS/BSD sed
         while { [ ! -e "${outputFile}" ] || ! grep -q "Nmap done at" "${outputFile}"; } && { [ ! -e "${tmpOutputFile}" ] || ! grep -i -q "quitting" "${tmpOutputFile}"; }; do
-                scanType="$(tail -n 2 "${tmpOutputFile}" 2>/dev/null | sed -ne '/elapsed/{s/.*undergoing \(.*\) Scan.*/\1/p}')"
-                percent="$(tail -n 2 "${tmpOutputFile}" 2>/dev/null | sed -ne '/% done/{s/.*About \(.*\)\..*% done.*/\1/p}')"
-                elapsed="$(tail -n 2 "${tmpOutputFile}" 2>/dev/null | sed -ne '/elapsed/{s/Stats: \(.*\) elapsed.*/\1/p}')"
-                remaining="$(tail -n 2 "${tmpOutputFile}" 2>/dev/null | sed -ne '/remaining/{s/.* (\(.*\) remaining.*/\1/p}')"
+                statsLines="$(tail -n 2 "${tmpOutputFile}" 2>/dev/null)"
+                scanType="$(printf '%s\n' "${statsLines}" | awk '/undergoing/ { sub(/.*undergoing /, ""); sub(/ Scan.*/, ""); print; exit }')"
+                percent="$(printf '%s\n' "${statsLines}" | awk '/% done/ { sub(/.*About /, ""); sub(/\..*% done.*/, ""); print; exit }')"
+                elapsed="$(printf '%s\n' "${statsLines}" | awk '/elapsed/ { sub(/.*Stats: /, ""); sub(/ elapsed.*/, ""); print; exit }')"
+                remaining="$(printf '%s\n' "${statsLines}" | awk '/remaining/ { sub(/.*\(/, ""); sub(/ remaining.*/, ""); print; exit }')"
                 progressBar "${scanType:-No}" "${percent:-0}" "${elapsed:-0:00:00}" "${remaining:-0:00:00}"
                 sleep "${refreshRate}"
         done
         printf "\033[0K\r\n\033[0K\r\n"
 
-        # Print final output, remove extra nmap noise
+        # Print final output, remove extra nmap noise (POSIX awk; avoids GNU sed hold-space)
         if [ -e "${outputFile}" ]; then
-                sed -n '/PORT.*STATE.*SERVICE/,/^# Nmap/H;${x;s/^\n\|\n[^\n]*\n# Nmap.*//gp}' "${outputFile}" | awk '!/^SF(:|-).*$/' | grep -v 'service unrecognized despite'
+                awk '
+                        /^PORT[[:space:]]+STATE[[:space:]]+SERVICE/ { printing = 1 }
+                        printing && /^# Nmap/ { exit }
+                        printing && !/^SF(:|-)/ { print }
+                ' "${outputFile}" | grep -v 'service unrecognized despite'
         else
                 cat "${tmpOutputFile}"
         fi
@@ -299,15 +322,17 @@ networkScan() {
                 # Discover live hosts with nmap
                 nmapProgressBar "${nmapType} -T4 --max-retries 1 --max-scan-delay 20 -n -sn -oN nmap/Network_${HOST}.nmap ${subnet}/24"
                 printf "${YELLOW}Found the following live hosts:${NC}\n\n"
-                cat nmap/Network_${HOST}.nmap | grep -v '#' | grep "$(echo $subnet | sed 's/..$//')" | awk {'print $5'}
+                cat nmap/Network_${HOST}.nmap | grep -v '#' | grep "$(echo $subnet | sed 's/..$//')" | awk '{print $5}'
         elif $pingable; then
                 # Discover live hosts with ping
                 echo >"nmap/Network_${HOST}.nmap"
                 for ip in $(seq 0 254); do
-                        (ping -c 1 -${TW} 1 "$(echo $subnet | sed 's/..$//').$ip" 2>/dev/null | grep 'stat' -A1 | xargs | grep -v ', 0.*received' | awk {'print $2'} >>"nmap/Network_${HOST}.nmap") &
+                        (ping -c 1 -${TW} 1 "$(echo $subnet | sed 's/..$//').$ip" 2>/dev/null | grep 'stat' -A1 | xargs | grep -v ', 0.*received' | awk '{print $2}' >>"nmap/Network_${HOST}.nmap") &
                 done
                 wait
-                sed -i '/^$/d' "nmap/Network_${HOST}.nmap"
+                # POSIX: avoid GNU sed -i; drop blank lines via temp file
+                grep -v '^$' "nmap/Network_${HOST}.nmap" >"nmap/Network_${HOST}.nmap.tmp" &&
+                        mv "nmap/Network_${HOST}.nmap.tmp" "nmap/Network_${HOST}.nmap"
                 sort -t . -k 3,3n -k 4,4n "nmap/Network_${HOST}.nmap"
         else
                 printf "${YELLOW}No ping detected.. TCP Network Scan is not implemented yet in Remote mode.\n${NC}"
@@ -426,7 +451,7 @@ UDPScan() {
                         echo
                 fi
 
-                nmapProgressBar "sudo ${nmapType} -sU --max-retries 1 --open --open -oN nmap/UDP_${HOST}.nmap ${HOST} ${DNSSTRING}" 3
+                nmapProgressBar "sudo ${nmapType} -sU --max-retries 1 --open -oN nmap/UDP_${HOST}.nmap ${HOST} ${DNSSTRING}" 3
                 assignPorts "${HOST}"
 
                 # Nmap version and default script scan on found UDP ports
@@ -532,8 +557,23 @@ recon() {
         secs=30
         count=0
 
-        # Ask user for which recon tools to run, default to All if no answer is detected in 30s
-        if [ -n "${availableRecon}" ]; then
+        # Non-interactive: --recon-skip, --yes/--recon-all, or non-TTY stdin defaults to All
+        if [ -z "${availableRecon}" ]; then
+                printf "${YELLOW}No Recon Recommendations found...\n"
+                printf "${NC}\n\n\n"
+        elif [ "${RECON_MODE}" = "skip" ]; then
+                printf "${YELLOW}Skipping recon tools (--recon-skip).\n"
+                printf "${NC}\n\n\n"
+        elif [ "${RECON_MODE}" = "all" ] || [ ! -t 0 ]; then
+                if [ "${RECON_MODE}" = "all" ]; then
+                        printf "${YELLOW}Running all recon tools (-y/--recon-all).\n"
+                else
+                        printf "${YELLOW}Non-interactive stdin detected; running all recon tools.\n"
+                fi
+                printf "${NC}\n"
+                runRecon "${HOST}" "All"
+        else
+                # Ask user for which recon tools to run, default to All if no answer in 30s
                 while [ "${reconCommand}" != "!" ]; do
                         printf "${YELLOW}\n"
                         printf "Which commands would you like to run?${NC}\nAll (Default), ${availableRecon}, Skip <!>\n\n"
@@ -563,9 +603,6 @@ recon() {
                                 printf "${NC}\n"
                         fi
                 done
-        else
-                printf "${YELLOW}No Recon Recommendations found...\n"
-                printf "${NC}\n\n\n"
         fi
 
         IFS="${origIFS}"
@@ -604,8 +641,8 @@ reconRecommend() {
                 printf "${YELLOW}DNS Recon:\n"
                 printf "${NC}\n"
                 echo "host -l \"${HOST}\" \"${DNSSERVER}\" | tee \"recon/hostname_${HOST}.txt\""
-                echo "dnsrecon -r \"${subnet}/24\" -n \"${DNSSERVER}\" | tee \"recon/dnsrecon_${HOST}.txt\""
-                echo "dnsrecon -r 127.0.0.0/24 -n \"${DNSSERVER}\" | tee \"recon/dnsrecon-local_${HOST}.txt\""
+                echo "dnsrecon -d \"${HOST}\" -r \"${subnet}/24\" -n \"${DNSSERVER}\" | tee \"recon/dnsrecon_${HOST}.txt\""
+                echo "dnsrecon -d \"${HOST}\" -r 127.0.0.0/24 -n \"${DNSSERVER}\" | tee \"recon/dnsrecon-local_${HOST}.txt\""
                 echo "dig -x \"${HOST}\" @${DNSSERVER} | tee \"recon/dig_${HOST}.txt\""
                 echo
         fi
@@ -671,14 +708,14 @@ reconRecommend() {
                 echo
         fi
 
-        # LDAP recon
-        if echo "${file}" | grep -q "389/tcp"; then
+        # LDAP recon — match 389/636 exactly (avoid substring match on 3389/tcp)
+        if echo "${file}" | grep -E '(^|[^0-9])(389|636)/tcp' >/dev/null; then
                 printf "${NC}\n"
                 printf "${YELLOW}ldap Recon:\n"
                 printf "${NC}\n"
                 echo "ldapsearch -x -h \"${HOST}\" -s base | tee \"recon/ldapsearch_${HOST}.txt\""
                 echo "ldapsearch -x -h \"${HOST}\" -b \"\$(grep rootDomainNamingContext \"recon/ldapsearch_${HOST}.txt\" | cut -d ' ' -f2)\" | tee \"recon/ldapsearch_DC_${HOST}.txt\""
-                echo "nmap -Pn -p 389 --script ldap-search --script-args 'ldap.username=\"\$(grep rootDomainNamingContext \"recon/ldapsearch_${HOST}.txt\" | cut -d \\" \\" -f2)\"' \"${HOST}\" -oN \"recon/nmap_ldap_${HOST}.txt\""
+                echo "nmap -Pn -p 389,636 --script ldap-search --script-args 'ldap.username=\"\$(grep rootDomainNamingContext \"recon/ldapsearch_${HOST}.txt\" | cut -d \\" \\" -f2)\"' \"${HOST}\" -oN \"recon/nmap_ldap_${HOST}.txt\""
                 echo
         fi
 
