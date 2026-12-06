@@ -95,8 +95,12 @@ Remote Mode is the unfinished product bet already called out in the README. The 
 **Approach:** Add a small `tcpProbe host port timeout` helper with **capability detection**, tried in order:
 
 1. `nc` / `ncat` / `netcat` with a short connect timeout (`-z` / `-w` variants as available)
-2. Optional: if `$BASH_VERSION` is set **or** `/bin/bash` is present and we intentionally invoke it for the probe only, bash `/dev/tcp` (never require bash as the script interpreter)
-3. Otherwise: print a clear error that Remote Port/Full/TCP-Network need `nc` (or static nmap via `-s`), and skip those scans
+2. Optional bash `/dev/tcp` **only after a live capability probe** (e.g. attempt a timed open to a known-closed local port or use a feature check). Presence of `/bin/bash` alone is not enough—builds can disable network redirections. Never require bash as the script interpreter.
+3. Otherwise: clear error that Remote Port/Full/TCP-Network need `nc` (prefer) or a usable static nmap path—see **`-s` / `-r` interaction** below—and skip those scans
+
+**Bash timeout:** If bash is selected, wrap each `/dev/tcp` attempt so the helper’s `timeout` is enforced (prefer `timeout(1)` when present; otherwise a `sleep`+`kill` watchdog around the bash child). If no timeout mechanism is available, **do not** select the bash backend—fall through to skip.
+
+**`-s` / `-r` interaction:** If a valid static nmap binary is available via `-s` (or auto-detected) **and** no TCP probe backend is available, leave Remote Mode: set `REMOTE=false` and use nmap for those scans (print a one-line notice). If the user forced `-r` **and** nmap is usable, prefer nmap over a missing TCP backend rather than silently skipping; document that `-r` without `nc`/nmap cannot Port/Full/TCP-Network scan.
 
 Document the chosen backend in the scan header. Cap concurrency with a simple job throttle regardless of backend.
 
@@ -115,6 +119,8 @@ Extend probing via the same `tcpProbe` backend to full range with clear progress
 ### 1.3 Remote Network Scan (TCP path)
 
 When host is not pingable, implement a lightweight TCP ping (probe 80/443/22 on subnet hosts via `tcpProbe`) instead of the current “not implemented” message.
+
+**Subnet derivation:** `header()` today builds `subnet` only when `HOST` is an IPv4 literal. For hostname targets, after resolving `urlIP`, recompute `subnet` from that address (same `/24` derivation as for literals) before the TCP network sweep. If resolution fails, skip Network TCP discovery with an explicit message—do not probe an empty subnet.
 
 ### 1.4 Remote UDP / Recon
 
@@ -192,7 +198,9 @@ Keep optional tools; never hard-fail if missing.
 
 | Risk | Mitigation |
 |------|------------|
-| “Pure shell” TCP is not POSIX (`/dev/tcp` = bash) | Capability-detect `nc`/ncat; optional bash-only probe subprocess; never require bash as `#!/bin/sh` |
+| “Pure shell” TCP is not POSIX (`/dev/tcp` = bash) | Capability-detect `nc`/ncat; probe `/dev/tcp` before selecting bash; enforce connect timeout or skip bash; never require bash as `#!/bin/sh` |
+| `-s` + `-r` with no `nc` skips scans | Prefer falling back to static/system nmap (`REMOTE=false`) with a notice when TCP backend missing |
+| Hostname Network scan has no subnet | Recompute `subnet` from resolved `urlIP` before TCP discovery |
 | Remote full-port scan DoS on tiny hosts | Low concurrency, timeouts, document limits; prefer common ports first |
 | Breaking POSIX while “fixing” macOS | Prefer `awk`; test with `dash` and BSD sed where possible |
 | Scope creep (spoofing, full rewrite) | Stick to phases; one PR per workstream |
