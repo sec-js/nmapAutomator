@@ -58,16 +58,28 @@ filledLen="${percentVal}"
 assert_eq "wide filledLen" "40" "${filledLen}"
 
 # UDP command line should not duplicate --open (grep script source)
-udpLine="$(grep 'sU --max-retries' ../nmapAutomator.sh || true)"
-case "${udpLine}" in
-*"--open --open"*)
-        printf 'not ok - UDP command must not duplicate --open\n'
+# Resolve relative to this test file so `sh tests/phase0_helpers.sh` from repo root works
+scriptDir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+nmapScript="${scriptDir}/../nmapAutomator.sh"
+if [ ! -f "${nmapScript}" ]; then
+        printf 'not ok - cannot find nmapAutomator.sh at %s\n' "${nmapScript}"
         fail=1
-        ;;
-*)
-        printf 'ok - UDP command must not duplicate --open\n'
-        ;;
-esac
+else
+        udpLine="$(grep 'sU --max-retries' "${nmapScript}")"
+        case "${udpLine}" in
+        *"--open --open"*)
+                printf 'not ok - UDP command must not duplicate --open\n'
+                fail=1
+                ;;
+        "")
+                printf 'not ok - UDP scan command not found in nmapAutomator.sh\n'
+                fail=1
+                ;;
+        *)
+                printf 'ok - UDP command must not duplicate --open\n'
+                ;;
+        esac
+fi
 
 if [ "${fail}" -ne 0 ]; then
         printf '\nphase0 helper checks failed\n'
