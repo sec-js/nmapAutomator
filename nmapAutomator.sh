@@ -89,12 +89,6 @@ else
         DNSSTRING="--system-dns"
 fi
 
-# Reject DNS values that could break into shell metacharacters when recon lines are eval'd
-if [ -n "${DNSSERVER}" ] && ! expr "${DNSSERVER}" : '^[0-9A-Za-z._:-]\{1,253\}$' >/dev/null; then
-        printf "${RED}\nInvalid DNS server value!\n"
-        usage
-fi
-
 # Set output dir or default to host-based dir
 if [ -z "${OUTPUTDIR}" ]; then
         OUTPUTDIR="${HOST}"
@@ -919,6 +913,12 @@ fi
 if ! expr "${HOST}" : '^\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)$' >/dev/null && ! expr "${HOST}" : '^\(\([[:alnum:]-]\{1,63\}\.\)*[[:alpha:]]\{2,6\}\)$' >/dev/null; then
         printf "${RED}\n"
         printf "${RED}Invalid IP or URL!\n"
+        usage
+fi
+
+# Reject DNS values that could break into shell metacharacters when recon lines are eval'd
+if [ -n "${DNSSERVER}" ] && ! expr "${DNSSERVER}" : '^[0-9A-Za-z._:-]\{1,253\}$' >/dev/null; then
+        printf "${RED}\nInvalid DNS server value!\n"
         usage
 fi
 
