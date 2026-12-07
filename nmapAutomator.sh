@@ -13,6 +13,10 @@ elapsedStart="$(date '+%H:%M:%S' | awk -F: '{print $1 * 3600 + $2 * 60 + $3}')"
 REMOTE=false
 # empty = interactive recon prompt; all = run all recon; skip = skip recon tools
 RECON_MODE=""
+# Remote TCP probe backend: nc | bash | none (set by detectTcpBackend)
+TCP_BACKEND=""
+TCP_NC=""
+TCP_NC_MODE=""
 
 # Parse flags
 while [ $# -gt 0 ]; do
@@ -144,7 +148,11 @@ header() {
         fi
 
         if expr "${HOST}" : '^\(\([[:alnum:]-]\{1,63\}\.\)*[[:alpha:]]\{2,6\}\)$' >/dev/null; then
-                urlIP="$(host -4 -W 1 ${HOST} ${DNSSERVER} 2>/dev/null | grep ${HOST} | head -n 1 | awk '{print $NF}')"
+                # Prefer an IPv4 address from host(1) output (skip CNAME aliases)
+                urlIP="$(host -4 -W 1 ${HOST} ${DNSSERVER} 2>/dev/null | awk '/has address|has IPv4 address/ {print $NF; exit}')"
+                if [ -z "${urlIP}" ]; then
+                        urlIP="$(host -4 -W 1 ${HOST} ${DNSSERVER} 2>/dev/null | awk '{print $NF}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
+                fi
                 if [ -n "${urlIP}" ]; then
                         printf "${YELLOW} with IP ${NC}${urlIP}\n\n"
                 else
@@ -156,11 +164,26 @@ header() {
 
         if $REMOTE; then
                 printf "${YELLOW}Running in Remote mode! Some scans will be limited.\n"
+                detectTcpBackend
+                if [ "${TCP_BACKEND}" = "none" ]; then
+                        if [ -n "${NMAPPATH}" ] && [ -x "${NMAPPATH}" ] && [ "$("${NMAPPATH}" -h 2>/dev/null | head -c4)" = "Nmap" ]; then
+                                printf "${YELLOW}No TCP probe backend (nc); falling back to nmap at ${NMAPPATH}.\n"
+                                REMOTE=false
+                                # Remote-format outputs lack "Nmap done at" and would hang nmapProgressBar
+                                removeIncompleteNmapOutputs
+                        else
+                                printf "${YELLOW}No TCP probe backend (install nc) and no usable nmap; Remote Port/Network TCP limited.\n"
+                        fi
+                else
+                        printf "${YELLOW}Remote TCP backend: ${TCP_BACKEND}${TCP_NC:+ (${TCP_NC})}\n"
+                fi
         fi
 
-        # Set $subnet variable
+        # Set $subnet variable (from IPv4 HOST, else from resolved urlIP)
         if expr "${HOST}" : '^\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)$' >/dev/null; then
                 subnet="$(echo "${HOST}" | cut -d "." -f 1,2,3).0"
+        elif [ -n "${urlIP}" ] && expr "${urlIP}" : '^\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)$' >/dev/null; then
+                subnet="$(echo "${urlIP}" | cut -d "." -f 1,2,3).0"
         fi
 
         # Set $nmapType variable based on ping
@@ -309,6 +332,203 @@ nmapProgressBar() {
         rm -f "${tmpOutputFile}"
 }
 
+# True if nc stderr looks like an unsupported-option / usage error (not connect refused)
+ncStderrIsUsageError() {
+        grep -qiE 'invalid|illegal|unrecognized|unknown option|bad option|usage:|busybox' "$1" 2>/dev/null
+}
+
+# True if stderr is empty or only connection-refused style noise
+ncStderrLooksLikeConnect() {
+        # Empty stderr is fine; otherwise require a refused/reset style message and no usage errors
+        if [ ! -s "$1" ]; then
+                return 0
+        fi
+        if ncStderrIsUsageError "$1"; then
+                return 1
+        fi
+        grep -qiE 'refused|reset|timed out|timeout|unreachable|no route' "$1" 2>/dev/null
+}
+
+# Remove Remote-format nmap outputs that would hang nmapProgressBar (no "Nmap done at")
+removeIncompleteNmapOutputs() {
+        for f in nmap/Port_"${HOST}".nmap nmap/Network_"${HOST}".nmap nmap/Full_"${HOST}".nmap; do
+                if [ -f "${f}" ] && ! grep -q 'Nmap done at' "${f}" 2>/dev/null; then
+                        mv -f "${f}" "${f}.remote.bak" 2>/dev/null || rm -f "${f}"
+                fi
+        done
+}
+
+# Discover a TCP connect backend for Remote Mode (POSIX script; optional tools)
+# Prefers nc/ncat/netcat; bash /dev/tcp only after a live probe + timeout wrapper
+# TCP_NC_MODE: z = nc -z -w; connect = nc -w without -z (BusyBox builds often lack -z)
+detectTcpBackend() {
+        TCP_BACKEND="none"
+        TCP_NC=""
+        TCP_NC_MODE=""
+
+        for cand in nc ncat netcat; do
+                if ! type "${cand}" >/dev/null 2>&1; then
+                        continue
+                fi
+
+                ncErr="$(mktemp)" || ncErr="/tmp/nmapAutomator_nc_err.$$"
+                # Prefer traditional -z zero-I/O scan when supported
+                "${cand}" -z -w 1 127.0.0.1 1 >/dev/null 2>"${ncErr}"
+                status=$?
+                if ncStderrLooksLikeConnect "${ncErr}"; then
+                        if [ "${status}" -eq 0 ] || [ "${status}" -eq 1 ]; then
+                                TCP_BACKEND="nc"
+                                TCP_NC="${cand}"
+                                TCP_NC_MODE="z"
+                                rm -f "${ncErr}"
+                                return 0
+                        fi
+                fi
+
+                # Fallback: connect mode without -z (requires timeout to bound hangs)
+                if type timeout >/dev/null 2>&1; then
+                        : >"${ncErr}"
+                        timeout 1 "${cand}" -w 1 127.0.0.1 1 </dev/null >/dev/null 2>"${ncErr}"
+                        status=$?
+                        if ncStderrLooksLikeConnect "${ncErr}"; then
+                                # 0 = connected; 1/124 = refused/timeout — option set is usable
+                                if [ "${status}" -eq 0 ] || [ "${status}" -eq 1 ] || [ "${status}" -eq 124 ]; then
+                                        TCP_BACKEND="nc"
+                                        TCP_NC="${cand}"
+                                        TCP_NC_MODE="connect"
+                                        rm -f "${ncErr}"
+                                        return 0
+                                fi
+                        fi
+                fi
+                rm -f "${ncErr}"
+        done
+
+        if ! type bash >/dev/null 2>&1; then
+                return 1
+        fi
+
+        # Require a timeout mechanism so filtered ports cannot stall scans
+        if type timeout >/dev/null 2>&1; then
+                bashErr="$(mktemp)" || bashErr="/tmp/nmapAutomator_bash_err.$$"
+                timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/1' >/dev/null 2>"${bashErr}"
+                status=$?
+                # Reject builds without /dev/tcp (Bad file descriptor / no such file)
+                if grep -qiE 'Bad file descriptor|No such file|/dev/tcp.*not|ambiguous redirect' "${bashErr}" 2>/dev/null; then
+                        rm -f "${bashErr}"
+                        return 1
+                fi
+                rm -f "${bashErr}"
+                # 0 = open, 1 = refused; 124 = timeout
+                if [ "${status}" -eq 0 ] || [ "${status}" -eq 1 ] || [ "${status}" -eq 124 ]; then
+                        TCP_BACKEND="bash"
+                        return 0
+                fi
+        fi
+
+        return 1
+}
+
+# TCP connect probe: $1=host $2=port $3=timeout_seconds
+# Returns 0 if open, 1 if closed/filtered/error
+tcpProbe() {
+        probeHost="$1"
+        probePort="$2"
+        probeTimeout="${3:-1}"
+
+        case "${TCP_BACKEND}" in
+        nc)
+                if [ "${TCP_NC_MODE}" = "connect" ]; then
+                        timeout "${probeTimeout}" "${TCP_NC}" -w "${probeTimeout}" "${probeHost}" "${probePort}" </dev/null >/dev/null 2>&1
+                else
+                        "${TCP_NC}" -z -w "${probeTimeout}" "${probeHost}" "${probePort}" >/dev/null 2>&1
+                fi
+                ;;
+        bash)
+                # Pass host/port as args — never interpolate untrusted HOST into bash -c text
+                timeout "${probeTimeout}" bash -c 'echo >"/dev/tcp/$0/$1"' "${probeHost}" "${probePort}" >/dev/null 2>&1
+                ;;
+        *)
+                return 2
+                ;;
+        esac
+}
+
+# Common TCP ports for Remote Port Scan (best-effort vs nmap top-ports)
+remoteCommonPorts="21 22 23 25 53 80 110 111 135 139 143 443 445 993 995 1723 3306 3389 5432 5900 6379 8080 8443 27017"
+
+# Remote Mode common-port TCP connect scan; writes nmap/Port_${HOST}.nmap for assignPorts
+remotePortScan() {
+        scanHost="${urlIP:-$HOST}"
+        portDir="$(mktemp -d "./nmap/Port_${HOST}.XXXXXX")" || return 1
+        portTmp="${portDir}/result.nmap"
+
+        {
+                printf "# Remote port scan via %s on %s\n" "${TCP_BACKEND}" "${scanHost}"
+                printf "PORT STATE SERVICE\n"
+        } >"${portTmp}"
+
+        job=0
+        for port in ${remoteCommonPorts}; do
+                (
+                        if tcpProbe "${scanHost}" "${port}" 1; then
+                                printf "%s/tcp open unknown\n" "${port}" >"${portDir}/${port}"
+                        fi
+                ) &
+                job=$((job + 1))
+                if [ $((job % 20)) -eq 0 ]; then
+                        wait
+                fi
+        done
+        wait
+
+        if ls "${portDir}"/[0-9]* >/dev/null 2>&1; then
+                sort -n "${portDir}"/[0-9]* >>"${portTmp}"
+        fi
+        mv -f "${portTmp}" "nmap/Port_${HOST}.nmap"
+        rm -rf "${portDir}"
+        cat "nmap/Port_${HOST}.nmap"
+}
+
+# Remote Mode TCP ping of subnet hosts on 22/80/443 when ICMP is blocked
+remoteNetworkTcpScan() {
+        if [ -z "${subnet}" ]; then
+                printf "${YELLOW}No subnet available for TCP network discovery (hostname unresolved?). Skipping.\n${NC}"
+                # Truncate stale Network results so later steps do not reuse them
+                : >"nmap/Network_${HOST}.nmap"
+                return 1
+        fi
+
+        prefix="$(echo "${subnet}" | sed 's/\.0$//')"
+        netDir="$(mktemp -d "./nmap/Network_${HOST}.XXXXXX")" || return 1
+        netTmp="${netDir}/result.nmap"
+        : >"${netTmp}"
+
+        job=0
+        ip=1
+        while [ "${ip}" -le 254 ]; do
+                (
+                        target="${prefix}.${ip}"
+                        if tcpProbe "${target}" 80 1 || tcpProbe "${target}" 443 1 || tcpProbe "${target}" 22 1; then
+                                printf "%s\n" "${target}" >"${netDir}/${ip}"
+                        fi
+                ) &
+                job=$((job + 1))
+                if [ $((job % 32)) -eq 0 ]; then
+                        wait
+                fi
+                ip=$((ip + 1))
+        done
+        wait
+
+        if ls "${netDir}"/[0-9]* >/dev/null 2>&1; then
+                sort -t . -k 3,3n -k 4,4n "${netDir}"/[0-9]* >>"${netTmp}"
+        fi
+        mv -f "${netTmp}" "nmap/Network_${HOST}.nmap"
+        rm -rf "${netDir}"
+        cat "nmap/Network_${HOST}.nmap"
+}
+
 # Nmap scan for live hosts
 networkScan() {
         printf "${GREEN}---------------------Starting Network Scan---------------------\n"
@@ -324,10 +544,12 @@ networkScan() {
                 printf "${YELLOW}Found the following live hosts:${NC}\n\n"
                 cat nmap/Network_${HOST}.nmap | grep -v '#' | grep "$(echo $subnet | sed 's/..$//')" | awk '{print $5}'
         elif $pingable; then
-                # Discover live hosts with ping
+                # Discover live hosts with ping (POSIX 0–254 loop; no seq)
                 echo >"nmap/Network_${HOST}.nmap"
-                for ip in $(seq 0 254); do
+                ip=0
+                while [ "${ip}" -le 254 ]; do
                         (ping -c 1 -${TW} 1 "$(echo $subnet | sed 's/..$//').$ip" 2>/dev/null | grep 'stat' -A1 | xargs | grep -v ', 0.*received' | awk '{print $2}' >>"nmap/Network_${HOST}.nmap") &
+                        ip=$((ip + 1))
                 done
                 wait
                 # POSIX: avoid GNU sed -i; drop blank lines via a unique temp file
@@ -336,8 +558,11 @@ networkScan() {
                 grep -v '^$' "nmap/Network_${HOST}.nmap" >"${networkTmp}" || true
                 mv -f "${networkTmp}" "nmap/Network_${HOST}.nmap"
                 sort -t . -k 3,3n -k 4,4n "nmap/Network_${HOST}.nmap"
+        elif [ "${TCP_BACKEND}" != "none" ] && [ -n "${TCP_BACKEND}" ]; then
+                printf "${YELLOW}No ping detected.. Using TCP probes (22/80/443) for network discovery.\n${NC}\n"
+                remoteNetworkTcpScan
         else
-                printf "${YELLOW}No ping detected.. TCP Network Scan is not implemented yet in Remote mode.\n${NC}"
+                printf "${YELLOW}No ping detected.. TCP Network Scan needs nc (or bash+/dev/tcp+timeout).\n${NC}"
         fi
 
         HOST="${origHOST}"
@@ -355,8 +580,11 @@ portScan() {
         if ! $REMOTE; then
                 nmapProgressBar "${nmapType} -T4 --max-retries 1 --max-scan-delay 20 --open -oN nmap/Port_${HOST}.nmap ${HOST} ${DNSSTRING}"
                 assignPorts "${HOST}"
+        elif [ "${TCP_BACKEND}" != "none" ] && [ -n "${TCP_BACKEND}" ]; then
+                remotePortScan
+                assignPorts "${HOST}"
         else
-                printf "${YELLOW}Port Scan is not implemented yet in Remote mode.\n${NC}"
+                printf "${YELLOW}Port Scan needs a TCP backend (nc) or nmap in Remote mode.\n${NC}"
         fi
 
         echo
