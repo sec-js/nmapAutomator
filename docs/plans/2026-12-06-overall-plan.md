@@ -4,7 +4,7 @@
 
 **Goal:** Keep `nmapAutomator` a reliable, portable background recon automator: fix known breakage, finish Remote Mode where it is useful, modernize recon recommendations carefully, and add lightweight verification so regressions stop shipping.
 
-**Architecture:** Single POSIX shell entrypoint (`nmapAutomator.sh`) with scan-type dispatch in `main()`, shared helpers for progress/output, and optional Remote Mode that falls back to pure shell when `nmap` is unavailable. No rewrite to another language in this plan—preserve lateral-movement / old-Unix portability.
+**Architecture:** Single POSIX shell entrypoint (`nmapAutomator.sh`) with scan-type dispatch in `main()`, shared helpers for progress/output, and optional Remote Mode when `nmap` is unavailable. Remote TCP scanning uses a detected external probe backend (typically `nc`), not non-POSIX shell features. No rewrite to another language in this plan—preserve lateral-movement / old-Unix portability.
 
 **Tech stack:** POSIX `sh`, `nmap` (optional static binary via `-s`), common recon CLIs (ffuf/gobuster, nikto, enum4linux, etc.), optional future CI with `shellcheck` + dry-run fixtures.
 
@@ -86,30 +86,48 @@ Make existing local mode trustworthy on Kali/Parrot **and** macOS/BSD before add
 
 ## Phase 1 — Finish Remote Mode (core scans)
 
-Remote Mode is the unfinished product bet already called out in the README. Prioritize **useful lateral-movement recon** with POSIX-only tools.
+Remote Mode is the unfinished product bet already called out in the README. The **script remains POSIX `/bin/sh`**, but TCP probing needs an external (or shell-specific) backend—POSIX has no built-in TCP connect primitive (`/dev/tcp` is a bash extension and fails on `dash`).
+
+### 1.0 TCP probe backend (prerequisite for 1.1–1.3)
+
+**Constraint:** Do not implement “pure shell” TCP connects that assume `/dev/tcp` or other non-POSIX features.
+
+**Approach:** Add a small `tcpProbe host port timeout` helper with **capability detection**, tried in order:
+
+1. `nc` / `ncat` / `netcat` with a short connect timeout (`-z` / `-w` variants as available)
+2. Optional bash `/dev/tcp` **only after a live capability probe** (e.g. attempt a timed open to a known-closed local port or use a feature check). Presence of `/bin/bash` alone is not enough—builds can disable network redirections. Never require bash as the script interpreter.
+3. Otherwise: clear error that Remote Port/Full/TCP-Network need `nc` (prefer) or a usable static nmap path—see **`-s` / `-r` interaction** below—and skip those scans
+
+**Bash timeout:** If bash is selected, wrap each `/dev/tcp` attempt so the helper’s `timeout` is enforced (prefer `timeout(1)` when present; otherwise a `sleep`+`kill` watchdog around the bash child). If no timeout mechanism is available, **do not** select the bash backend—fall through to skip.
+
+**`-s` / `-r` interaction:** If a valid static nmap binary is available via `-s` (or auto-detected) **and** no TCP probe backend is available, leave Remote Mode: set `REMOTE=false` and use nmap for those scans (print a one-line notice). If the user forced `-r` **and** nmap is usable, prefer nmap over a missing TCP backend rather than silently skipping; document that `-r` without `nc`/nmap cannot Port/Full/TCP-Network scan.
+
+Document the chosen backend in the scan header. Cap concurrency with a simple job throttle regardless of backend.
 
 ### 1.1 Remote Port Scan
 
-**Files:** `portScan()`, helpers as needed
+**Files:** `portScan()`, `tcpProbe` helper
 
-**Approach (recommended):** Pure-shell TCP connect probe over a common-ports list (and optional `-p` port list later), write results in a shape `assignPorts` can consume (or a Remote-specific assigner). Cap concurrency (e.g. background jobs with a simple throttle) to avoid resource exhaustion on small devices.
+**Approach:** Use `tcpProbe` over a common-ports list (and optional `-p` port list later); write results in a shape `assignPorts` can consume (or a Remote-specific assigner).
 
 **Out of scope for v1:** Full 1–65535 sweep (defer to 1.2 with stricter rate limits).
 
 ### 1.2 Remote Full Scan
 
-Extend port probing to full range with clear progress, lower parallelism, and resume/skip if Port results already exist. Document expected runtime and that this is best-effort vs nmap.
+Extend probing via the same `tcpProbe` backend to full range with clear progress, lower parallelism, and resume/skip if Port results already exist. Document expected runtime and that this is best-effort vs nmap.
 
 ### 1.3 Remote Network Scan (TCP path)
 
-When host is not pingable, implement a lightweight TCP ping (e.g. connect to 80/443/22 on subnet hosts) instead of the current “not implemented” message.
+When host is not pingable, implement a lightweight TCP ping (probe 80/443/22 on subnet hosts via `tcpProbe`) instead of the current “not implemented” message.
+
+**Subnet derivation:** `header()` today builds `subnet` only when `HOST` is an IPv4 literal. For hostname targets, after resolving `urlIP`, recompute `subnet` from that address (same `/24` derivation as for literals) before the TCP network sweep. If resolution fails, skip Network TCP discovery with an explicit message—do not probe an empty subnet.
 
 ### 1.4 Remote UDP / Recon
 
 - **UDP:** Document as unsupported without raw sockets/nmap, or offer a tiny optional helper only when capabilities exist; do not fake UDP with TCP.
 - **Recon:** Run only tools that are present; skip nmap-dependent recommenders; reuse `runRecon` filtering.
 
-**Deliverable:** README Remote Mode checklist updated; Network (ping + TCP), Port, and Full work under `-r` without nmap.
+**Deliverable:** README Remote Mode checklist updated; Network (ping + TCP), Port, and Full work under `-r` without nmap when a TCP backend is available; honest skip message when none is.
 
 ---
 
@@ -163,6 +181,7 @@ Keep optional tools; never hard-fail if missing.
 0.3 UDP --open + recon LDAP/dnsrecon + sed -i
 0.2 non-interactive recon flags
 0.4 shellcheck + CI
+1.0 tcpProbe backend (nc / optional bash /dev/tcp / clear skip)
 1.1 Remote Port
 1.3 Remote Network TCP
 1.2 Remote Full
@@ -179,6 +198,9 @@ Keep optional tools; never hard-fail if missing.
 
 | Risk | Mitigation |
 |------|------------|
+| “Pure shell” TCP is not POSIX (`/dev/tcp` = bash) | Capability-detect `nc`/ncat; probe `/dev/tcp` before selecting bash; enforce connect timeout or skip bash; never require bash as `#!/bin/sh` |
+| `-s` + `-r` with no `nc` skips scans | Prefer falling back to static/system nmap (`REMOTE=false`) with a notice when TCP backend missing |
+| Hostname Network scan has no subnet | Recompute `subnet` from resolved `urlIP` before TCP discovery |
 | Remote full-port scan DoS on tiny hosts | Low concurrency, timeouts, document limits; prefer common ports first |
 | Breaking POSIX while “fixing” macOS | Prefer `awk`; test with `dash` and BSD sed where possible |
 | Scope creep (spoofing, full rewrite) | Stick to phases; one PR per workstream |
@@ -190,7 +212,7 @@ Keep optional tools; never hard-fail if missing.
 
 1. Port/Script scans work without `sed` errors on Linux and macOS.
 2. Recon and All modes can run fully non-interactively.
-3. Remote Mode: Network + Port (+ Full) usable without nmap.
+3. Remote Mode: Network + Port (+ Full) usable without nmap when `nc` (or another detected TCP backend) is present; clear skip otherwise.
 4. `shellcheck` clean (or waived with comments) in CI.
 5. README accurately reflects Remote Mode and new flags.
 
