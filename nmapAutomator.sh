@@ -16,6 +16,7 @@ RECON_MODE=""
 # Remote TCP probe backend: nc | bash | none (set by detectTcpBackend)
 TCP_BACKEND=""
 TCP_NC=""
+TCP_NC_MODE=""
 
 # Parse flags
 while [ $# -gt 0 ]; do
@@ -325,23 +326,55 @@ nmapProgressBar() {
         rm -f "${tmpOutputFile}"
 }
 
+# True if nc stderr looks like an unsupported-option / usage error (not connect refused)
+ncStderrIsUsageError() {
+        grep -qiE 'invalid|illegal|unrecognized|unknown option|bad option|usage:|busybox' "$1" 2>/dev/null
+}
+
 # Discover a TCP connect backend for Remote Mode (POSIX script; optional tools)
 # Prefers nc/ncat/netcat; bash /dev/tcp only after a live probe + timeout wrapper
+# TCP_NC_MODE: z = nc -z -w; connect = nc -w without -z (BusyBox builds often lack -z)
 detectTcpBackend() {
         TCP_BACKEND="none"
         TCP_NC=""
+        TCP_NC_MODE=""
 
         for cand in nc ncat netcat; do
-                if type "${cand}" >/dev/null 2>&1; then
-                        # Exit 0 (open) or 1 (refused) still proves -z/-w works
-                        "${cand}" -z -w 1 127.0.0.1 1 >/dev/null 2>&1
-                        status=$?
+                if ! type "${cand}" >/dev/null 2>&1; then
+                        continue
+                fi
+
+                ncErr="$(mktemp)" || ncErr="/tmp/nmapAutomator_nc_err.$$"
+                # Prefer traditional -z zero-I/O scan when supported
+                "${cand}" -z -w 1 127.0.0.1 1 >/dev/null 2>"${ncErr}"
+                status=$?
+                if ! ncStderrIsUsageError "${ncErr}"; then
                         if [ "${status}" -eq 0 ] || [ "${status}" -eq 1 ]; then
                                 TCP_BACKEND="nc"
                                 TCP_NC="${cand}"
+                                TCP_NC_MODE="z"
+                                rm -f "${ncErr}"
                                 return 0
                         fi
                 fi
+
+                # Fallback: connect mode without -z (requires timeout to bound hangs)
+                if type timeout >/dev/null 2>&1; then
+                        : >"${ncErr}"
+                        timeout 1 "${cand}" -w 1 127.0.0.1 1 </dev/null >/dev/null 2>"${ncErr}"
+                        status=$?
+                        if ! ncStderrIsUsageError "${ncErr}"; then
+                                # 0 = connected; 1/124 = refused/timeout — option set is usable
+                                if [ "${status}" -eq 0 ] || [ "${status}" -eq 1 ] || [ "${status}" -eq 124 ]; then
+                                        TCP_BACKEND="nc"
+                                        TCP_NC="${cand}"
+                                        TCP_NC_MODE="connect"
+                                        rm -f "${ncErr}"
+                                        return 0
+                                fi
+                        fi
+                fi
+                rm -f "${ncErr}"
         done
 
         if ! type bash >/dev/null 2>&1; then
@@ -371,7 +404,11 @@ tcpProbe() {
 
         case "${TCP_BACKEND}" in
         nc)
-                "${TCP_NC}" -z -w "${probeTimeout}" "${probeHost}" "${probePort}" >/dev/null 2>&1
+                if [ "${TCP_NC_MODE}" = "connect" ]; then
+                        timeout "${probeTimeout}" "${TCP_NC}" -w "${probeTimeout}" "${probeHost}" "${probePort}" </dev/null >/dev/null 2>&1
+                else
+                        "${TCP_NC}" -z -w "${probeTimeout}" "${probeHost}" "${probePort}" >/dev/null 2>&1
+                fi
                 ;;
         bash)
                 timeout "${probeTimeout}" bash -c "echo >/dev/tcp/${probeHost}/${probePort}" >/dev/null 2>&1

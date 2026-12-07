@@ -37,6 +37,12 @@ assert_ok "remoteNetworkTcpScan defined" $?
 grep -q 'falling back to nmap' "${nmapScript}"
 assert_ok "documents nmap fallback when no TCP backend" $?
 
+grep -q 'ncStderrIsUsageError' "${nmapScript}"
+assert_ok "rejects nc usage errors before accepting backend" $?
+
+grep -q 'TCP_NC_MODE' "${nmapScript}"
+assert_ok "supports nc connect mode without -z" $?
+
 grep -q 'subnet.*urlIP\|urlIP.*subnet' "${nmapScript}"
 assert_ok "derives subnet from urlIP" $?
 
