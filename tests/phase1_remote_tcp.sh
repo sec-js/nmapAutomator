@@ -3,10 +3,17 @@
 set -eu
 
 fail=0
-scriptDir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+scriptDir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 nmapScript="${scriptDir}/../nmapAutomator.sh"
 work="$(mktemp -d)"
-cleanup() { rm -rf "${work}"; }
+listenerPid=""
+cleanup() {
+        if [ -n "${listenerPid}" ]; then
+                kill "${listenerPid}" 2>/dev/null || true
+                wait "${listenerPid}" 2>/dev/null || true
+        fi
+        rm -rf "${work}"
+}
 trap cleanup EXIT
 
 assert_ok() {
@@ -43,13 +50,49 @@ assert_ok "rejects nc usage errors before accepting backend" $?
 grep -q 'TCP_NC_MODE' "${nmapScript}"
 assert_ok "supports nc connect mode without -z" $?
 
-grep -q 'subnet.*urlIP\|urlIP.*subnet' "${nmapScript}"
-assert_ok "derives subnet from urlIP" $?
+grep -q 'bash -c '\''echo >"/dev/tcp/\$0/\$1"'\''' "${nmapScript}" || grep -Fq "bash -c 'echo >\"/dev/tcp/\$0/\$1\"'" "${nmapScript}"
+assert_ok "bash tcpProbe passes host/port as args" $?
 
-# Live smoke: Remote Port scan against localhost
+grep -q 'removeIncompleteNmapOutputs' "${nmapScript}"
+assert_ok "clears incomplete Remote outputs before nmap fallback" $?
+
+# Executable subnet-from-urlIP branch (not just a comment)
+grep -E 'subnet=.*urlIP|urlIP.*cut -d' "${nmapScript}" | grep -vq '^[[:space:]]*#'
+assert_ok "derives subnet from urlIP in executable code" $?
+
+# Live smoke: Remote Port scan against localhost with a known open listener
 outdir="${work}/out"
 mkdir -p "${outdir}"
 cd "${outdir}"
+
+# Prefer a common remoteCommonPorts value so remotePortScan can see it
+listenPort=8080
+if type nc >/dev/null 2>&1; then
+        # Keep a listener up for the duration of the scan
+        while true; do nc -l -p "${listenPort}" -w 1 >/dev/null 2>&1 || nc -l "${listenPort}" >/dev/null 2>&1 || true; done &
+        listenerPid=$!
+        sleep 0.3
+elif type python3 >/dev/null 2>&1; then
+        python3 - <<'PY' &
+import socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 8080))
+s.listen(5)
+while True:
+    try:
+        c, _ = s.accept()
+        c.close()
+    except Exception:
+        time.sleep(0.05)
+PY
+        listenerPid=$!
+        sleep 0.3
+else
+        printf 'ok - # skip listener-backed discovery (no nc/python3)\n'
+        listenPort=""
+fi
+
 set +e
 sh "${nmapScript}" -H 127.0.0.1 -t Port -r >"${work}/run.log" 2>&1
 rc=$?
@@ -73,6 +116,17 @@ if [ -f "${portFile}" ]; then
         assert_ok "writes Port nmap output file" 0
         grep -q 'PORT STATE SERVICE' "${portFile}"
         assert_ok "Port file has header" $?
+        if [ -n "${listenPort}" ] && grep -Eq 'Remote TCP backend: (nc|bash)' "${work}/run.log"; then
+                if grep -E "^${listenPort}/tcp[[:space:]]+open" "${portFile}" >/dev/null; then
+                        assert_ok "discovers open listener on ${listenPort}/tcp" 0
+                else
+                        assert_ok "discovers open listener on ${listenPort}/tcp" 1
+                        printf 'Port file contents:\n'
+                        cat "${portFile}" || true
+                fi
+        else
+                printf 'ok - # skip open-port assertion (no TCP backend or no listener)\n'
+        fi
 else
         assert_ok "writes Port nmap output file" 1
 fi
