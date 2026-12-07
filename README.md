@@ -38,13 +38,14 @@ nmapAutomator is 100% POSIX compatible, so it can run on any `sh` shell, and on 
 If you want to run nmapAutomator on a remote machine, simply download a static nmap binary from [this link](https://github.com/andrew-d/static-binaries/raw/master/binaries/linux/x86_64/nmap), or with [static-get](https://github.com/minos-org/minos-static), and transfer it to the remote machine. You can then use `-s/--static-nmap` to specify the path to the static nmap binary.
 
 ### Remote Mode (Beta)
-With the `-r/--remote` flag nmapAutomator will run in Remote Mode, which is designed to run using POSIX shell commands only, without relying on any external tools.  
-Remote Mode is still under development. Only following scans currently work with `-r`:
-- [x] Network Scan (currently ping only)
-- [ ] Port Scan
+With the `-r/--remote` flag nmapAutomator will run in Remote Mode when nmap is unavailable (or when forced). TCP connect probes use a detected backend (`nc`/`ncat`/`netcat`, or bash `/dev/tcp` with `timeout`). If no backend exists but a usable nmap/`-s` binary is present, the script falls back to nmap.
+
+Remote Mode status:
+- [x] Network Scan (ping, or TCP probes on 22/80/443 when ping fails)
+- [x] Port Scan (common ports via TCP connect)
 - [ ] Full Scan
-- [ ] UDP Scan
-- [ ] Recon Scan
+- [ ] UDP Scan (needs raw sockets/nmap; not faked over TCP)
+- [ ] Recon Scan (runs only tools that are already installed)
 
 ### Output
 nmapAutomator saves the output of each type of scan is saved into a separate file, under the output directory.  
