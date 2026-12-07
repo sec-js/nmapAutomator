@@ -1,0 +1,19 @@
+name: shellcheck
+
+on:
+  push:
+    branches: [master, "cursor/**"]
+  pull_request:
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Lint nmapAutomator.sh
+        # Fail on warning+; pre-existing info notes (e.g. SC2059 color printf) are allowed
+        run: shellcheck -s sh -S warning nmapAutomator.sh
+      - name: Phase 0 helper tests
+        run: sh tests/phase0_helpers.sh

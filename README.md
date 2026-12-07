@@ -88,6 +88,7 @@ sudo ln -s $(pwd)/nmapAutomator/nmapAutomator.sh /usr/local/bin/
 ./nmapAutomator.sh -h
 Usage: nmapAutomator.sh -H/--host <TARGET-IP> -t/--type <TYPE>
 Optional: [-r/--remote <REMOTE MODE>] [-d/--dns <DNS SERVER>] [-o/--output <OUTPUT DIRECTORY>] [-s/--static-nmap <STATIC NMAP PATH>]
+          [-y/--yes/--recon-all <AUTO RUN ALL RECON>] [--recon-skip <SKIP RECON TOOLS>]
 
 Scan Types:
 	Network : Shows all live hosts in the host's network (~15 seconds)
@@ -100,11 +101,13 @@ Scan Types:
 	All     : Runs all the scans (~20-30 minutes)
 ```
 
+Recon prompts: use `-y`/`--recon-all` to run all recommended tools without waiting, or `--recon-skip` to skip them. Non-TTY stdin (piped/automated runs) defaults to running all recon tools.
+
 **Example scans**:
 ```
 ./nmapAutomator.sh --host 10.1.1.1 --type All
 ./nmapAutomator.sh -H 10.1.1.1 -t Basic
-./nmapAutomator.sh -H academy.htb -t Recon -d 1.1.1.1
+./nmapAutomator.sh -H academy.htb -t Recon -d 1.1.1.1 -y
 ./nmapAutomator.sh -H 10.10.10.10 -t network -s ./nmap
 ```
 
