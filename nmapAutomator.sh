@@ -529,6 +529,111 @@ remoteNetworkTcpScan() {
         cat "nmap/Network_${HOST}.nmap"
 }
 
+# True when $1 is one of the Remote common ports already covered by Port scan
+remoteCommonPortCovered() {
+        case " ${remoteCommonPorts} " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+        esac
+}
+
+# Remote Mode full TCP connect scan (1-65535); writes nmap/Full_${HOST}.nmap
+# Reuses Port-scan results when present so common ports are not probed twice
+remoteFullScan() {
+        scanHost="${urlIP:-$HOST}"
+        fullOut="nmap/Full_${HOST}.nmap"
+
+        # Match local nmapProgressBar: reuse a completed Full output when it already exists
+        if [ -f "${fullOut}" ]; then
+                printf "${YELLOW}Reusing existing Full scan results in ${fullOut}\n${NC}"
+                cat "${fullOut}"
+                return 0
+        fi
+
+        fullDir="$(mktemp -d "./nmap/Full_${HOST}.XXXXXX")" || return 1
+        fullTmp="${fullDir}/result.nmap"
+        skipCommon=false
+
+        {
+                printf "# Remote full scan via %s on %s\n" "${TCP_BACKEND}" "${scanHost}"
+                printf "# Best-effort TCP connect scan of ports 1-65535; slower and less accurate than nmap\n"
+                printf "PORT STATE SERVICE\n"
+        } >"${fullTmp}"
+
+        # Port output lists open ports only; a completed Port file means common ports were already probed
+        if [ -f "nmap/Port_${HOST}.nmap" ]; then
+                skipCommon=true
+                printf "${YELLOW}Reusing Port scan results; skipping Remote common ports already probed.\n${NC}"
+                openFromPort="$(awk -F/ '/^[0-9]+\// {print $1}' "nmap/Port_${HOST}.nmap")"
+                for openPort in ${openFromPort}; do
+                        printf "%s/tcp open unknown\n" "${openPort}" >"${fullDir}/${openPort}"
+                done
+        fi
+
+        printf "${YELLOW}Remote Full Scan can take a long time on filtered hosts (low concurrency, 1s timeout).\n${NC}"
+
+        fullJob=0
+        fullScanned=0
+        fullPort=1
+        while [ "${fullPort}" -le 65535 ]; do
+                if $skipCommon && remoteCommonPortCovered "${fullPort}"; then
+                        fullScanned=$((fullScanned + 1))
+                        fullPort=$((fullPort + 1))
+                        continue
+                fi
+
+                (
+                        if tcpProbe "${scanHost}" "${fullPort}" 1; then
+                                printf "%s/tcp open unknown\n" "${fullPort}" >"${fullDir}/${fullPort}"
+                        fi
+                ) &
+                fullJob=$((fullJob + 1))
+                fullScanned=$((fullScanned + 1))
+                # Lower concurrency than Remote Port scan to avoid overwhelming small hosts
+                if [ $((fullJob % 8)) -eq 0 ]; then
+                        wait
+                        if [ $((fullJob % 4096)) -eq 0 ]; then
+                                fullPct=$((fullScanned * 100 / 65535))
+                                printf "Remote Full Scan progress: %s/65535 (%s%%)\n" "${fullScanned}" "${fullPct}"
+                        fi
+                fi
+                fullPort=$((fullPort + 1))
+        done
+        wait
+        printf "Remote Full Scan progress: %s/65535 (100%%)\n" "${fullScanned}"
+
+        if ls "${fullDir}"/[0-9]* >/dev/null 2>&1; then
+                sort -n "${fullDir}"/[0-9]* >>"${fullTmp}"
+        fi
+        mv -f "${fullTmp}" "${fullOut}"
+        rm -rf "${fullDir}"
+        cat "${fullOut}"
+}
+
+# Map a TCP port to a coarse service hint so Remote recon can recommend tools without nmap -sV
+remotePortServiceHint() {
+        case "$1" in
+        80 | 8080) printf 'http\n' ;;
+        443 | 8443) printf 'ssl/http\n' ;;
+        25) printf 'smtp\n' ;;
+        53) printf 'domain\n' ;;
+        139 | 445) printf 'microsoft-ds\n' ;;
+        389) printf 'ldap\n' ;;
+        636) printf 'ldaps\n' ;;
+        1521) printf 'oracle\n' ;;
+        *) printf 'unknown\n' ;;
+        esac
+}
+
+# Build recon input lines from Remote Port/Full results (no service detection)
+remoteReconFileFromPorts() {
+        reconPortsFile="$1"
+        awk -F/ '/^[0-9]+\// {print $1}' "${reconPortsFile}" | while read -r reconPort; do
+                [ -n "${reconPort}" ] || continue
+                printf "%s/tcp open %s\n" "${reconPort}" "$(remotePortServiceHint "${reconPort}")"
+        done
+}
+
 # Nmap scan for live hosts
 networkScan() {
         printf "${GREEN}---------------------Starting Network Scan---------------------\n"
@@ -659,8 +764,13 @@ fullScan() {
                                 assignPorts "${HOST}"
                         fi
                 fi
+        elif [ "${TCP_BACKEND}" != "none" ] && [ -n "${TCP_BACKEND}" ]; then
+                printf "${YELLOW}Remote Full Scan uses TCP connect probes (best-effort vs nmap).\n${NC}"
+                remoteFullScan
+                assignPorts "${HOST}"
+                printf "${YELLOW}Service/script detection needs nmap; Remote Full Scan reports open TCP ports only.\n${NC}"
         else
-                printf "${YELLOW}Full Scan is not implemented yet in Remote mode.\n${NC}"
+                printf "${YELLOW}Full Scan needs a TCP backend (nc) or nmap in Remote mode.\n${NC}"
         fi
 
         echo
@@ -704,7 +814,7 @@ UDPScan() {
                         printf "${NC}\n"
                 fi
         else
-                printf "${YELLOW}UDP Scan is not implemented yet in Remote mode.\n${NC}"
+                printf "${YELLOW}UDP Scan needs nmap/raw sockets and is not supported in Remote mode.\n${NC}"
         fi
 
         echo
@@ -869,7 +979,21 @@ reconRecommend() {
         elif [ -f "nmap/Script_${HOST}.nmap" ]; then
                 ports="${commonPorts}"
                 file="$(grep "open" "nmap/Script_${HOST}.nmap" | grep -v "#")"
-
+        elif [ -f "nmap/Full_${HOST}.nmap" ] || [ -f "nmap/Port_${HOST}.nmap" ]; then
+                # Remote Mode has no -sV output; infer coarse services from well-known ports
+                if [ -n "${allPorts}" ]; then
+                        ports="${allPorts}"
+                else
+                        ports="${commonPorts}"
+                fi
+                file=""
+                if [ -f "nmap/Port_${HOST}.nmap" ]; then
+                        file="$(remoteReconFileFromPorts "nmap/Port_${HOST}.nmap")"
+                fi
+                if [ -f "nmap/Full_${HOST}.nmap" ]; then
+                        file="$(printf '%s\n%s\n' "${file}" "$(remoteReconFileFromPorts "nmap/Full_${HOST}.nmap")")"
+                fi
+                file="$(printf '%s\n' "${file}" | awk 'NF && !seen[$0]++')"
         fi
 
         # SMTP recon
@@ -974,7 +1098,10 @@ reconRecommend() {
                 printf "${NC}\n"
                 echo "ldapsearch -x -h \"${HOST}\" -s base | tee \"recon/ldapsearch_${HOST}.txt\""
                 echo "ldapsearch -x -h \"${HOST}\" -b \"\$(grep rootDomainNamingContext \"recon/ldapsearch_${HOST}.txt\" | cut -d ' ' -f2)\" | tee \"recon/ldapsearch_DC_${HOST}.txt\""
-                echo "nmap -Pn -p 389,636 --script ldap-search --script-args 'ldap.username=\"\$(grep rootDomainNamingContext \"recon/ldapsearch_${HOST}.txt\" | cut -d \\" \\" -f2)\"' \"${HOST}\" -oN \"recon/nmap_ldap_${HOST}.txt\""
+                # nmap NSE recommendations need a local nmap binary
+                if ! $REMOTE; then
+                        echo "nmap -Pn -p 389,636 --script ldap-search --script-args 'ldap.username=\"\$(grep rootDomainNamingContext \"recon/ldapsearch_${HOST}.txt\" | cut -d \\" \\" -f2)\"' \"${HOST}\" -oN \"recon/nmap_ldap_${HOST}.txt\""
+                fi
                 echo
         fi
 
@@ -985,7 +1112,7 @@ reconRecommend() {
                 printf "${NC}\n"
                 echo "smbmap -H \"${HOST}\" | tee \"recon/smbmap_${HOST}.txt\""
                 echo "smbclient -L \"//${HOST}/\" -U \"guest\"% | tee \"recon/smbclient_${HOST}.txt\""
-                if [ "${osType}" = "Windows" ]; then
+                if [ "${osType}" = "Windows" ] && ! $REMOTE; then
                         echo "nmap -Pn -p445 --script vuln -oN \"recon/SMB_vulns_${HOST}.txt\" \"${HOST}\""
                 elif [ "${osType}" = "Linux" ]; then
                         echo "enum4linux -a \"${HOST}\" | tee \"recon/enum4linux_${HOST}.txt\""
@@ -1109,7 +1236,8 @@ main() {
                 scriptScan "${HOST}"
                 ;;
         [Ff]ull) fullScan "${HOST}" ;;
-        [Uu]dp) UDPScan "${HOST}" ;;
+        # Usage/README say UDP; [Uu]dp alone matches udp/Udp but not UDP
+        UDP | [Uu]dp) UDPScan "${HOST}" ;;
         [Vv]ulns)
                 [ ! -f "nmap/Port_${HOST}.nmap" ] && portScan "${HOST}"
                 vulnsScan "${HOST}"

@@ -43,9 +43,9 @@ With the `-r/--remote` flag nmapAutomator will run in Remote Mode when nmap is u
 Remote Mode status:
 - [x] Network Scan (ping, or TCP probes on 22/80/443 when ping fails)
 - [x] Port Scan (common ports via TCP connect)
-- [ ] Full Scan
-- [ ] UDP Scan (needs raw sockets/nmap; not faked over TCP)
-- [ ] Recon Scan (runs only tools that are already installed)
+- [x] Full Scan (TCP connect 1-65535, concurrency 8; best-effort vs nmap, can take a long time on filtered hosts)
+- [x] UDP Scan (unsupported without nmap/raw sockets; not faked over TCP)
+- [x] Recon Scan (recommends from Port/Full results using well-known port hints; runs only tools that are already installed; skips nmap NSE suggestions)
 
 ### Output
 nmapAutomator saves the output of each type of scan is saved into a separate file, under the output directory.  
@@ -126,7 +126,8 @@ Recon prompts: use `-y`/`--recon-all` to run all recommended tools without waiti
 - [x] Add network scanning type, so nmapAutomator can discover live hosts on the network.
 - [ ] Enable usage of multiple scan types in one scan.
 - [ ] Enable scanning of multiple hosts in one scan.
-- [ ] Fully implement Remote Mode on all scans
+- [x] Remote Mode Full Scan (TCP connect) and recon from discovered ports
+- [ ] Remote Mode Script/Vulns scans (still need nmap)
 
 
 **Feel free to send your pull requests :)**  
