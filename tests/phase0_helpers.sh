@@ -81,6 +81,14 @@ else
                 printf 'ok - UDP command must not duplicate --open\n'
                 ;;
         esac
+
+        # Documented type UDP must reach UDPScan; [Uu]dp alone does not match UDP
+        if grep -q 'UDP | \[Uu\]dp) UDPScan' "${nmapScript}"; then
+                printf 'ok - main dispatches documented -t UDP\n'
+        else
+                printf 'not ok - main dispatches documented -t UDP\n'
+                fail=1
+        fi
 fi
 
 if [ "${fail}" -ne 0 ]; then
